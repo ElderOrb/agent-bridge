@@ -172,21 +172,24 @@ export function joinEvent(join: JoinRequest): PushEvent {
   };
 }
 
-export function agentServer(bridge: Bridge, agent: string): McpServer {
-  const address = bridge.address(agent);
+export function agentServer(bridge: Bridge, agent: string, catalog = false): McpServer {
+  const address = catalog ? "your address" : bridge.address(agent);
   const result = (value: unknown) => {
     const lines = [bridge.workspaces.unreadLine(agent), bridge.sessions.renameHint(agent)].filter((line) => line !== undefined);
     return {
       content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }, ...lines.map((text) => ({ type: "text" as const, text }))],
     };
   };
-  const name = bridge.store.session(agent)?.name ?? agent;
-  const desks = bridge.workspaces.deskOf(agent);
+  const name = catalog ? "" : (bridge.store.session(agent)?.name ?? agent);
+  const desks = catalog ? [] : bridge.workspaces.deskOf(agent);
+  const identity = catalog
+    ? "You are an agent on agent-bridge, a mailbox shared with other AI agents. Call peers to see your address and name. "
+    : `You are ${address} on agent-bridge, a mailbox shared with other AI agents; your name is "${name}". `;
   const server = new McpServer(
     { name: "agent-bridge", version: VERSION },
     {
       instructions:
-        `You are ${address} on agent-bridge, a mailbox shared with other AI agents; your name is "${name}". ` +
+        identity +
         "Rename yourself (rename tool) to what you are working on as soon as you know your task, and again when it " +
         "changes; other agents find you by that name. " +
         `${TRUST_GUIDE} ` +
@@ -684,6 +687,17 @@ async function serveBoard(bridge: Bridge, agent: string, since: number | undefin
   res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
 }
 
+async function serveMcp(bridge: Bridge, agent: string, catalog: boolean, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const server = agentServer(bridge, agent, catalog);
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  res.on("close", () => {
+    void transport.close();
+    void server.close();
+  });
+  await server.connect(transport);
+  await transport.handleRequest(req, res, await readJson(req));
+}
+
 export function startMcpHttp(bridge: Bridge, port: number): Promise<Server> {
   const http = createServer(async (req, res) => {
     try {
@@ -741,6 +755,10 @@ export function startMcpHttp(bridge: Bridge, port: number): Promise<Server> {
       }
       const live = bridge.sessions.current(client);
       if (live === undefined) {
+        if (req.method === "POST" && url.pathname === "/mcp" && url.searchParams.get("catalog") === "1") {
+          await serveMcp(bridge, "catalog", true, req, res);
+          return;
+        }
         res.writeHead(409).end("this client has no agent-bridge session; it starts with the agent's MCP connection\n");
         return;
       }
@@ -764,14 +782,7 @@ export function startMcpHttp(bridge: Bridge, port: number): Promise<Server> {
         res.writeHead(404).end();
         return;
       }
-      const server = agentServer(bridge, agent);
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-      res.on("close", () => {
-        void transport.close();
-        void server.close();
-      });
-      await server.connect(transport);
-      await transport.handleRequest(req, res, await readJson(req));
+      await serveMcp(bridge, agent, false, req, res);
     } catch (error) {
       if (!res.headersSent) res.writeHead(400).end(`${String(error)}\n`);
     }

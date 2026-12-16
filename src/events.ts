@@ -11,6 +11,13 @@ export const FOLDER_HEADER = "x-agent-bridge-folder";
 export const NAME_HEADER = "x-agent-bridge-name";
 export const RESUME_HEADER = "x-agent-bridge-resume";
 export const SESSION_HEADER = "x-agent-bridge-session";
+export const OPENCODE_SESSION_META = "ai.opencode/sessionID";
+
+// OpenCode hosts many sessions in one process; each session gets its own client
+// suffix, shared by the plugin's event stream and the MCP shim's tool calls.
+export function sessionClient(base: string | number, sessionID: string): string {
+  return `${base}:${sessionID}`;
+}
 
 export interface Claim {
   folder: string;
