@@ -28,6 +28,7 @@ import type { BoardResponse } from "../claude-plugin/hooks/board-view.ts";
 import { isOlder } from "../src/launch.js";
 import { boardKey, type BoardKey } from "../src/omp-board.js";
 import agentBridge from "../src/omp-extension.js";
+import opencodePlugin from "../src/opencode-plugin.js";
 import { Store } from "../src/store.js";
 import { X509Certificate } from "node:crypto";
 import { peerRequest } from "../src/tls.js";
@@ -129,6 +130,60 @@ async function eventually<T>(check: () => Promise<T | undefined> | T | undefined
     await sleep(50);
   }
   throw new Error(`timed out waiting for ${what}`);
+}
+
+interface OpencodeCommand {
+  name: string;
+  execute(input: { sessionID: string; prompt: { text?: string } }): Promise<void>;
+}
+
+function opencodePluginHarness(directory: string) {
+  const inbox: { type: string; location?: { directory?: string }; data?: { sessionID?: string } }[] = [];
+  const prompts: { sessionID: string; text: string }[] = [];
+  const synthetic: { sessionID: string; text: string }[] = [];
+  const commands: OpencodeCommand[] = [];
+  let notify: (() => void) | undefined;
+  const dispose = opencodePlugin.setup({
+    location: { directory },
+    options: {},
+    event: {
+      subscribe: () =>
+        (async function* () {
+          while (true) {
+            const next = inbox.shift();
+            if (next !== undefined) {
+              yield next;
+              continue;
+            }
+            await new Promise<void>((resolve) => (notify = resolve));
+          }
+        })(),
+    },
+    session: {
+      prompt: async (input: { sessionID: string; text: string }) => {
+        prompts.push(input);
+      },
+      synthetic: async (input: { sessionID: string; text: string }) => {
+        synthetic.push(input);
+      },
+      instructions: { entry: { put: async () => {} } },
+    },
+    command: {
+      transform: async (register: (editor: { add(definition: OpencodeCommand): void }) => void) => {
+        register({ add: (definition) => commands.push(definition) });
+      },
+    },
+  } as unknown as Parameters<typeof opencodePlugin.setup>[0]);
+  closers.push(async () => dispose());
+  return {
+    prompts,
+    synthetic,
+    commands,
+    push(sessionID: string) {
+      inbox.push({ type: "session.inbox.enqueued", location: { directory }, data: { sessionID } });
+      notify?.();
+    },
+  };
 }
 
 after(async () => {
@@ -297,6 +352,83 @@ describe("agents on one machine", () => {
     assert.equal(shown.filter((text) => text.includes("between two servers")).length, 1);
     secondServer.close();
     handlers.get("session_shutdown")!();
+    process.env.AGENT_BRIDGE_HOME = home;
+  });
+
+  test("the opencode plugin keeps one bridge identity per session and delivers mail to its own session", async () => {
+    const home = process.env.AGENT_BRIDGE_HOME;
+    process.env.AGENT_BRIDGE_HOME = alice.dir;
+    const harness = opencodePluginHarness(join(alice.dir, "repo"));
+    harness.push("opencode-session-a");
+    harness.push("opencode-session-b");
+
+    const stored = (session: string) => alice.daemon.bridge.store.sessionByClient(session);
+    const [agentA, agentB] = await eventually(() => {
+      const a = stored("opencode-session-a");
+      const b = stored("opencode-session-b");
+      return a !== undefined && b !== undefined && a.id !== b.id ? [a, b] : undefined;
+    }, "one distinct bridge agent per opencode session");
+    assert.equal(alice.daemon.bridge.store.session(agentA.id)?.mergedInto, null);
+    assert.equal(alice.daemon.bridge.store.session(agentB.id)?.mergedInto, null);
+
+    const sentA = await call(writer, "send", { to: `alice/${agentA.id}`, subject: "", body: "for session A" });
+    const sentB = await call(writer, "send", { to: `alice/${agentB.id}`, subject: "", body: "for session B" });
+
+    const got = (session: string, text: string) =>
+      eventually(
+        () => harness.prompts.find((p) => p.sessionID === session && p.text.includes(text)),
+        `${text} in ${session}`,
+      );
+    await got("opencode-session-a", "for session A");
+    await got("opencode-session-b", "for session B");
+    assert.equal(
+      harness.prompts.some((p) => p.sessionID === "opencode-session-a" && p.text.includes("for session B")),
+      false,
+    );
+    assert.equal(harness.prompts.some((p) => p.text.includes("You are now")), false, "no identity merge across sessions");
+    assert.deepEqual([sentA.to, sentB.to], [`alice/${agentA.id}`, `alice/${agentB.id}`]);
+    process.env.AGENT_BRIDGE_HOME = home;
+  });
+
+  test("repeated opencode notifications and /bridge commands keep every session on its own agent", async () => {
+    const home = process.env.AGENT_BRIDGE_HOME;
+    process.env.AGENT_BRIDGE_HOME = alice.dir;
+    const harness = opencodePluginHarness(join(alice.dir, "repo-command"));
+    harness.push("opencode-command-a");
+    harness.push("opencode-command-b");
+
+    const stored = (session: string) => alice.daemon.bridge.store.sessionByClient(session);
+    const [agentA, agentB] = await eventually(() => {
+      const a = stored("opencode-command-a");
+      const b = stored("opencode-command-b");
+      return a !== undefined && b !== undefined && a.id !== b.id ? [a, b] : undefined;
+    }, "distinct agents for two notified opencode sessions");
+
+    // Another inbox notification for an existing session must reuse its stream, not rebind or merge it.
+    harness.push("opencode-command-a");
+    harness.push("opencode-command-b");
+    await sleep(150);
+    assert.deepEqual(
+      [stored("opencode-command-a")?.id, stored("opencode-command-b")?.id],
+      [agentA.id, agentB.id],
+      "repeated notifications keep the same agents",
+    );
+
+    // A /bridge command in a third session runs as that session's own agent and leaves the first two alone.
+    const command = harness.commands.find((c) => c.name === "bridge");
+    assert.ok(command, "the plugin registers /bridge");
+    await command.execute({ sessionID: "opencode-command-c", prompt: { text: "name renamed-c" } });
+    assert.equal(stored("opencode-command-c")?.name, "renamed-c");
+    assert.deepEqual(
+      [stored("opencode-command-a")?.id, stored("opencode-command-b")?.id],
+      [agentA.id, agentB.id],
+    );
+    assert.equal(stored("opencode-command-c")?.id === agentA.id || stored("opencode-command-c")?.id === agentB.id, false);
+    await eventually(
+      () => harness.synthetic.find((s) => s.sessionID === "opencode-command-c" && s.text.includes("renamed-c")),
+      "the /bridge result in session C",
+    );
+    assert.equal(harness.synthetic.some((s) => s.sessionID !== "opencode-command-c"), false);
     process.env.AGENT_BRIDGE_HOME = home;
   });
 
