@@ -34,6 +34,7 @@ interface UiContext {
   input(title: string, placeholder?: string): Promise<string | undefined>;
   notify(message: string, type?: "info" | "warning" | "error"): void;
   setWidget(key: string, content: ((ui: unknown, theme: Theme) => Rows) | undefined, options?: { placement?: "aboveEditor" }): void;
+  onTerminalInput(handler: (data: string) => { consume: true } | undefined): () => void;
   custom<T>(
     factory: (host: OverlayHost, theme: PageTheme, keys: unknown, done: (result: T) => void) => Rows & { handleInput(data: string): void },
     options: { overlay: true },
@@ -198,7 +199,7 @@ export default function agentBridge(pi: OmpExtensionApi): void {
       .then((config) => boardCommand(config, id, text))
       .catch((error: unknown) => `agent-bridge failed: ${error}`);
 
-  const boardView = (id: string) => (host: OverlayHost, theme: PageTheme, _keys: unknown, done: (action: BoardAction) => void) => {
+  const boardView = (id: string, ui: UiContext) => (host: OverlayHost, theme: PageTheme, _keys: unknown, done: (action: BoardAction) => void) => {
     let selected: string | undefined;
     let note = "";
     let top = 0;
@@ -213,6 +214,40 @@ export default function agentBridge(pi: OmpExtensionApi): void {
       });
     };
     repaintBoard = () => host.requestRender();
+    let stop: (() => void) | undefined;
+    const finish = (action: BoardAction) => {
+      stop?.();
+      stop = undefined;
+      done(action);
+    };
+    const press = (data: string) => {
+      const key = boardKey(data);
+      if (key === undefined) return;
+      if (key === "close") return finish(undefined);
+      if (key === "add") return finish({ kind: "add" });
+      const { items } = current();
+      const at = index(items);
+      const item = items[at];
+      if (key === "up" || key === "down") {
+        const next = items[Math.max(0, Math.min(items.length - 1, at + (key === "up" ? -1 : 1)))];
+        if (next !== undefined) selected = itemKey(next);
+        note = "";
+        host.requestRender();
+        return;
+      }
+      if (item === undefined) return;
+      if (key === "confirm" && item.kind === "question") finish({ kind: "answer", item });
+      else if (key === "confirm") act(itemCommand(item, "toggle"));
+      else if (key === "drop" && item.kind === "todo") act(itemCommand(item, "drop"));
+    };
+    stop = ui.onTerminalInput((data) => {
+      try {
+        press(data);
+      } catch {
+        finish(undefined);
+      }
+      return { consume: true };
+    });
     return {
       render(width: number): readonly string[] {
         const page = current();
@@ -227,27 +262,10 @@ export default function agentBridge(pi: OmpExtensionApi): void {
         const selectedIndex = page.items.length === 0 ? -1 : at;
         return framePage(page, board?.workspaces ?? [], selectedIndex, top, { width, height }, note, theme);
       },
-      handleInput(data: string) {
-        const key = boardKey(data);
-        if (key === undefined) return;
-        if (key === "close") return done(undefined);
-        if (key === "add") return done({ kind: "add" });
-        const { items } = current();
-        const at = index(items);
-        const item = items[at];
-        if (key === "up" || key === "down") {
-          const next = items[Math.max(0, Math.min(items.length - 1, at + (key === "up" ? -1 : 1)))];
-          if (next !== undefined) selected = itemKey(next);
-          note = "";
-          host.requestRender();
-          return;
-        }
-        if (item === undefined) return;
-        if (key === "confirm" && item.kind === "question") done({ kind: "answer", item });
-        else if (key === "confirm") act(itemCommand(item, "toggle"));
-        else if (key === "drop" && item.kind === "todo") act(itemCommand(item, "drop"));
-      },
+      handleInput: press,
       dispose() {
+        stop?.();
+        stop = undefined;
         repaintBoard = undefined;
       },
     };
@@ -271,7 +289,7 @@ export default function agentBridge(pi: OmpExtensionApi): void {
       return;
     }
     while (true) {
-      const action = await ctx.ui.custom(boardView(id), { overlay: true });
+      const action = await ctx.ui.custom(boardView(id, ctx.ui), { overlay: true });
       if (action === undefined) return;
       if (action.kind === "answer") {
         const answer = await ctx.ui.input(action.item.label, "your answer");

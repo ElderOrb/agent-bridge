@@ -1087,6 +1087,10 @@ describe("omp board keys", () => {
       ["k", "up"],
       ["\x1b[97;3u", undefined],
       ["d", "drop"],
+      ["\x1b[27;129u", "close"],
+      ["\x1b[1;129B", "down"],
+      ["\x1b[13;129u", "confirm"],
+      ["\x1b[99;133u", "close"],
     ];
     assert.deepEqual(cases.map(([data]) => boardKey(data)), cases.map(([, key]) => key));
   });

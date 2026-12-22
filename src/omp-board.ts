@@ -17,22 +17,24 @@ interface Line {
 export type BoardKey = "up" | "down" | "confirm" | "close" | "add" | "drop";
 
 const HINTS = "↑↓ move   ⏎ tick off / answer   a add   d drop   esc close";
-const CSI_ARROW = /^\x1b\[(?:1;(\d+)(?::(\d))?)?([AB])$/;
-const CSI_U = /^\x1b\[(\d+)(?::\d*)*(?:;(\d+)(?::(\d))?)?u$/;
+const CSI = /^\x1b\[([0-9:;]*)([ABu])$/;
 const SHIFT = 1;
 const CTRL = 4;
-const RELEASE = "3";
+const LOCKS = 64 | 128;
+const RELEASE = 3;
 
 export function boardKey(data: string): BoardKey | undefined {
   if (data === "\x1bOA") return "up";
   if (data === "\x1bOB") return "down";
-  const arrow = CSI_ARROW.exec(data);
-  if (arrow !== null) return arrow[2] === RELEASE ? undefined : arrow[3] === "A" ? "up" : "down";
-  const csi = CSI_U.exec(data);
+  const csi = CSI.exec(data);
   if (csi === null && data.length !== 1) return undefined;
-  if (csi?.[3] === RELEASE) return undefined;
-  const code = csi === null ? data.charCodeAt(0) : Number(csi[1]);
-  const mods = csi?.[2] === undefined ? 0 : Number(csi[2]) - 1;
+  const [first = "", second = ""] = (csi?.[1] ?? "").split(";");
+  const [mod = "1", event = "1"] = second.split(":");
+  if (Number(event) === RELEASE) return undefined;
+  if (csi?.[2] === "A") return "up";
+  if (csi?.[2] === "B") return "down";
+  const code = csi === null ? data.charCodeAt(0) : Number(first.split(":")[0]);
+  const mods = (Number(mod || "1") - 1) & ~LOCKS;
   if (code === 3 || (code === 99 && (mods & CTRL) !== 0)) return "close";
   if ((mods & ~SHIFT) !== 0) return undefined;
   const keys: Record<number, BoardKey> = { 27: "close", 113: "close", 13: "confirm", 10: "confirm", 32: "confirm", 107: "up", 106: "down", 97: "add", 100: "drop" };
