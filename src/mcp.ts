@@ -770,17 +770,17 @@ export function startMcpHttp(bridge: Bridge, port: number): Promise<Server> {
         res.writeHead(200).end();
         return;
       }
-      const live = bridge.sessions.current(client);
-      if (live === undefined) {
-        if (req.method === "POST" && url.pathname === "/mcp" && url.searchParams.get("catalog") === "1") {
-          const body = await readJson(req);
-          if (!catalogAllows(body)) {
-            res.writeHead(403).end("the MCP catalog only answers initialize and list requests\n");
-            return;
-          }
-          await serveMcp(bridge, "catalog", true, req, res, body);
+      if (req.method === "POST" && url.pathname === "/mcp" && url.searchParams.get("catalog") === "1") {
+        const body = await readJson(req);
+        if (!catalogAllows(body)) {
+          res.writeHead(403).end("the MCP catalog only answers initialize and list requests\n");
           return;
         }
+        await serveMcp(bridge, "catalog", true, req, res, body);
+        return;
+      }
+      const live = bridge.sessions.current(client);
+      if (live === undefined) {
         res.writeHead(409).end("this client has no agent-bridge session; it starts with the agent's MCP connection\n");
         return;
       }

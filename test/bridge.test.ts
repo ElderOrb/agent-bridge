@@ -577,7 +577,17 @@ describe("agents on one machine", () => {
       headers: { authorization: `Bearer ${alice.config.adminToken}`, [CLIENT_HEADER]: "catalog-check", "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "peers", arguments: {} } }),
     });
-    assert.equal(catalogCall.status, 403, "the catalog refuses tools/call");
+    assert.equal(catalogCall.status, 403, "the catalog refuses tools/call even with no live base session");
+
+    const baseSession = await alice.session(base, { folder: "repo" });
+    const catalogWithLiveBase = await fetch(`http://127.0.0.1:${alice.config.mcpPort}/mcp?catalog=1`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${alice.config.adminToken}`, [CLIENT_HEADER]: base, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "peers", arguments: {} } }),
+    });
+    assert.equal(catalogWithLiveBase.status, 403, "the catalog refuses tools/call even when the base client is live");
+    baseSession.close();
+    await eventually(() => (alice.daemon.bridge.sessions.current(base) === undefined ? true : undefined), "base session closed");
 
     harness.push("opencode-mcp-a", "session.deleted");
     await eventually(() => (alice.daemon.bridge.sessions.isLive(agentA.id) ? undefined : true), "session A stream closed on deletion");

@@ -70,6 +70,7 @@ export async function runStdioShim(name: string | undefined, dir: string): Promi
   let catalog: Client | undefined;
   let catalogConnecting: Promise<Client> | undefined;
   let initialized = false;
+  let flushing = false;
   let deliver: ((event: PushEvent) => Promise<void>) | undefined;
   const early: PushEvent[] = [];
 
@@ -77,12 +78,17 @@ export async function runStdioShim(name: string | undefined, dir: string): Promi
   const server = new Server({ name: "agent-bridge", version: VERSION }, { capabilities });
 
   const flush = () => {
-    if (!initialized || single === undefined || deliver !== undefined) return;
+    if (!initialized || single === undefined || deliver !== undefined || flushing) return;
     const send = (event: PushEvent) => server.notification({ method: "notifications/claude/channel", params: event });
-    deliver = send;
+    flushing = true;
     void (async () => {
-      for (const event of early.splice(0)) await send(event);
-    })();
+      try {
+        while (early.length > 0) await send(early.shift()!);
+      } finally {
+        flushing = false;
+        deliver = send;
+      }
+    })().catch(() => {});
   };
 
   const startSingle = (): Promise<SingleAgent> => {
@@ -95,7 +101,7 @@ export async function runStdioShim(name: string | undefined, dir: string): Promi
             for await (const event of readEvents(config, base, claim)) {
               if (event.meta.kind === "identity" || event.meta.kind === "hello") claim.resume = event.meta.id;
               if (event.meta.kind === "hello") session.resolve();
-              else if (deliver === undefined) early.push(event);
+              else if (deliver === undefined || flushing) early.push(event);
               else await deliver(event);
             }
           } catch (error) {
