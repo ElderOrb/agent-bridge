@@ -206,7 +206,10 @@ function opencodePluginHarness(directory: string) {
   };
 }
 
-async function opencodeMcpClient(dir: string): Promise<Client> {
+async function stdioMcpClient(
+  dir: string,
+  options: { name?: string; args?: string[]; env?: Record<string, string> } = {},
+): Promise<Client> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
@@ -214,19 +217,23 @@ async function opencodeMcpClient(dir: string): Promise<Client> {
     env[key] = value;
   }
   env.AGENT_BRIDGE_HOME = dir;
+  Object.assign(env, options.env ?? {});
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [fileURLToPath(new URL("../src/bin.js", import.meta.url)), "mcp"],
+    args: [fileURLToPath(new URL("../src/bin.js", import.meta.url)), ...(options.args ?? ["mcp"])],
     env,
     stderr: "inherit",
   });
-  const mcp = new Client({ name: "opencode", version: "test" });
+  const mcp = new Client({ name: options.name ?? "opencode", version: "test" });
   await mcp.connect(transport);
   closers.push(async () => {
     await mcp.close().catch(() => {});
   });
   return mcp;
 }
+
+const opencodeMcpClient = (dir: string) =>
+  stdioMcpClient(dir, { name: "opencode", env: { CLAUDE_CODE_SESSION_ID: "inherited-from-claude" } });
 
 async function callMeta(client: Client, name: string, args: Record<string, unknown>, sessionID: string): Promise<any> {
   const response = await client.callTool({ name, arguments: args, _meta: { [OPENCODE_SESSION_META]: sessionID } });
@@ -564,6 +571,36 @@ describe("agents on one machine", () => {
     const acked = await callMeta(shim, "ack", { ids: [sent.id] }, "opencode-mcp-a");
     assert.deepEqual(acked.marked, [sent.id]);
     assert.equal(alice.daemon.bridge.sessions.current(base), undefined, "MCP tools did not create a ghost agent");
+
+    const catalogCall = await fetch(`http://127.0.0.1:${alice.config.mcpPort}/mcp?catalog=1`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${alice.config.adminToken}`, [CLIENT_HEADER]: "catalog-check", "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "peers", arguments: {} } }),
+    });
+    assert.equal(catalogCall.status, 403, "the catalog refuses tools/call");
+
+    harness.push("opencode-mcp-a", "session.deleted");
+    await eventually(() => (alice.daemon.bridge.sessions.isLive(agentA.id) ? undefined : true), "session A stream closed on deletion");
+    harness.push("opencode-mcp-b", "session.archived");
+    await eventually(() => (alice.daemon.bridge.sessions.isLive(agentB.id) ? undefined : true), "session B stream closed on archival");
+    process.env.AGENT_BRIDGE_HOME = home;
+  });
+
+  test("the stdio shim keeps the single-agent path for non-OpenCode clients and honours --agent", async () => {
+    const home = process.env.AGENT_BRIDGE_HOME;
+    process.env.AGENT_BRIDGE_HOME = alice.dir;
+    const manual = await stdioMcpClient(alice.dir, { name: "manual-client", args: ["mcp", "--agent", "manual-agent"] });
+    const listed = await manual.listTools();
+    assert.ok(listed.tools.some((tool) => tool.name === "send"));
+    const seen = await call(manual, "peers");
+    assert.equal(seen.name, "manual-agent");
+    const renamed = await call(manual, "rename", { name: "manual-renamed" });
+    assert.equal(renamed.name, "manual-renamed");
+    await manual.close();
+    await eventually(
+      () => (alice.daemon.bridge.sessions.current(String(process.pid)) === undefined ? true : undefined),
+      "manual shim session closed",
+    );
     process.env.AGENT_BRIDGE_HOME = home;
   });
 

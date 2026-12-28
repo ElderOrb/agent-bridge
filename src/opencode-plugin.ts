@@ -56,6 +56,13 @@ export default {
 
     const clientOf = (sessionID: string) => sessionClient(base, sessionID);
 
+    const stop = (sessionID: string) => {
+      const stream = streams.get(sessionID);
+      if (stream === undefined) return;
+      streams.delete(sessionID);
+      stream.abort.abort();
+    };
+
     const start = (sessionID: string): Stream => {
       const existing = streams.get(sessionID);
       if (existing !== undefined) return existing;
@@ -95,10 +102,21 @@ export default {
     };
 
     void (async () => {
-      const types = ["session.created", "session.viewed", "session.execution.started", "session.inbox.enqueued"];
+      const types = [
+        "session.created",
+        "session.viewed",
+        "session.execution.started",
+        "session.inbox.enqueued",
+        "session.deleted",
+        "session.archived",
+      ];
       for await (const event of ctx.event.subscribe({ types, signal: controller.signal })) {
         if (event.location?.directory !== directory || !event.data?.sessionID) continue;
         const id = event.data.sessionID;
+        if (event.type === "session.deleted" || event.type === "session.archived") {
+          stop(id);
+          continue;
+        }
         if (event.type === "session.created" && event.data.parentID) continue;
         if (event.type === "session.inbox.enqueued") {
           await ctx.session.instructions.entry.put({ sessionID: id, key: "agent-bridge", value: TRUST_GUIDE }).catch(() => {});

@@ -687,7 +687,24 @@ async function serveBoard(bridge: Bridge, agent: string, since: number | undefin
   res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
 }
 
-async function serveMcp(bridge: Bridge, agent: string, catalog: boolean, req: IncomingMessage, res: ServerResponse): Promise<void> {
+const CATALOG_METHODS = new Set(["initialize", "notifications/initialized", "ping", "tools/list", "prompts/list"]);
+
+function catalogAllows(body: unknown): boolean {
+  const messages = Array.isArray(body) ? body : [body];
+  return messages.every((message) => {
+    if (typeof message !== "object" || message === null || !("method" in message)) return false;
+    return typeof message.method === "string" && CATALOG_METHODS.has(message.method);
+  });
+}
+
+async function serveMcp(
+  bridge: Bridge,
+  agent: string,
+  catalog: boolean,
+  req: IncomingMessage,
+  res: ServerResponse,
+  body?: unknown,
+): Promise<void> {
   const server = agentServer(bridge, agent, catalog);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   res.on("close", () => {
@@ -695,7 +712,7 @@ async function serveMcp(bridge: Bridge, agent: string, catalog: boolean, req: In
     void server.close();
   });
   await server.connect(transport);
-  await transport.handleRequest(req, res, await readJson(req));
+  await transport.handleRequest(req, res, body === undefined ? await readJson(req) : body);
 }
 
 export function startMcpHttp(bridge: Bridge, port: number): Promise<Server> {
@@ -756,7 +773,12 @@ export function startMcpHttp(bridge: Bridge, port: number): Promise<Server> {
       const live = bridge.sessions.current(client);
       if (live === undefined) {
         if (req.method === "POST" && url.pathname === "/mcp" && url.searchParams.get("catalog") === "1") {
-          await serveMcp(bridge, "catalog", true, req, res);
+          const body = await readJson(req);
+          if (!catalogAllows(body)) {
+            res.writeHead(403).end("the MCP catalog only answers initialize and list requests\n");
+            return;
+          }
+          await serveMcp(bridge, "catalog", true, req, res, body);
           return;
         }
         res.writeHead(409).end("this client has no agent-bridge session; it starts with the agent's MCP connection\n");
